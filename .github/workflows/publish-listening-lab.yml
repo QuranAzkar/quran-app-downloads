@@ -43,31 +43,25 @@ jobs:
           test "$(jq -r '.cardData.license // empty' hf_model.json | tr A-Z a-z)" = "mit"
           curl -fsSL "$api/tree/main?recursive=true" > hf_tree.json
           jq -r '.[] | select(.type=="file") | "\(.path)\t\(.size)\t\(.lfs.oid // "-")"' hf_tree.json
-          jq -r '.[] | select(.type=="file") | select(.path|test("\\.onnx$")) | .path' hf_tree.json > onnx.txt
-          jq -r '.[] | select(.type=="file") | select(.path|test("tokens")) | .path' hf_tree.json > tokens.txt
-          test "$(wc -l < onnx.txt)" = 1 || { echo "expected exactly one .onnx file"; exit 1; }
-          test "$(wc -l < tokens.txt)" = 1 || { echo "expected exactly one tokens file"; exit 1; }
-          : > asr.sha256
-          for p in $(cat onnx.txt tokens.txt); do
-            name="quran-asr-small-$(basename "$p")"
-            curl -fsSL --retry 3 -o "out/$name" "https://huggingface.co/Abdou/quran-asr-small/resolve/main/$p"
-            size=$(jq -r --arg p "$p" '.[]|select(.path==$p)|.size' hf_tree.json)
-            test "$(stat -c %s "out/$name")" = "$size"
-            oid=$(jq -r --arg p "$p" '.[]|select(.path==$p)|.lfs.oid // empty' hf_tree.json)
-            if [ -n "$oid" ]; then echo "$oid  $name" >> asr.sha256; fi
+          # The int8 model (the 36 MB file the research measured) and its tokens.
+          m=model.int8.onnx; t=tokens.txt
+          test "$(jq -r --arg p $m '.[]|select(.path==$p)|.size' hf_tree.json)" = 36081762
+          test "$(jq -r --arg p $t '.[]|select(.path==$p)|.size' hf_tree.json)" = 180
+          for p in $m $t; do
+            curl -fsSL --retry 3 -o "out/quran-asr-small-$p" "https://huggingface.co/Abdou/quran-asr-small/resolve/main/$p"
           done
-          test "$(stat -c %s out/quran-asr-small-$(basename "$(cat onnx.txt)"))" = 36081762
-          test "$(stat -c %s out/quran-asr-small-$(basename "$(cat tokens.txt)"))" = 180
+          # model: Hugging Face's LFS SHA-256; tokens: its git blob id.
+          echo "$(jq -r --arg p $m '.[]|select(.path==$p)|.lfs.oid' hf_tree.json)  quran-asr-small-$m" > asr.sha256
           (cd out && sha256sum -c ../asr.sha256)
+          test "$(git hash-object out/quran-asr-small-$t)" = "$(jq -r --arg p $t '.[]|select(.path==$p)|.oid' hf_tree.json)"
+          stat -c '%s %n' out/quran-asr-small-*
           curl -fsSL -o out/QURAN_ASR_SMALL_README.md https://huggingface.co/Abdou/quran-asr-small/resolve/main/README.md
-          cp onnx.txt tokens.txt out/ 2>/dev/null || true
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd out
-          rm -f onnx.txt tokens.txt
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           {
