@@ -1,0 +1,85 @@
+# One-off: publish the listening lab's files as release listening-lab-v1.
+# Every file is checked against a fingerprint fixed in advance (Tilawa: PL2's
+# pinned SHA-256 from @tilawa/core 2.1.0; quran-asr-small: Hugging Face's own
+# LFS SHA-256 and the sizes in the 8 Dec research). Any mismatch stops it.
+name: Publish listening lab v1
+on:
+  push:
+    branches: [tools/listening-lab-v1]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and check Tilawa's files
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          get() { curl -fsSL --retry 3 -o "out/$1" "$2"; }
+          get tilawa-v2-lite-c16-l128-int8.onnx https://tilawa.dev/v2/models/tilawa-v2-lite-c16-l128-int8/1/model.onnx
+          get tilawa-v2-full-c16-l128-int8.onnx https://tilawa.dev/v2/models/tilawa-v2-full-c16-l128-int8/1/model.onnx
+          get ref-v3.json https://tilawa.dev/v2/reference/ref-v3.json
+          cp listening-lab/TILAWA_LICENSE.txt listening-lab/TILAWA_NOTICE.md out/
+          cd out
+          cat > ../tilawa.sha256 <<'SUMS'
+          46a9eb19dd20174dd7236364202f98d6f35027c6aba9e1c550d4ad69f34557af  tilawa-v2-lite-c16-l128-int8.onnx
+          755f72bd74d7a1867823ad1a5849c04439454a0fbf571713a49168a01c157f8a  tilawa-v2-full-c16-l128-int8.onnx
+          e99a307aec4fd5d5d5bf8f3ad0d9dcb7f6f92c92f3e98c56a0ece874482d1c37  ref-v3.json
+          aaba1020f09b4d3798b1d6965d7ead0c0ddbaf5252a949fa5cc8120c2b8f27e5  TILAWA_LICENSE.txt
+          d0ab594f055ec8075648c309938850e198f557ac89619f5509b44b1e42ef6adf  TILAWA_NOTICE.md
+          SUMS
+          sed -i 's/^ *//' ../tilawa.sha256
+          sha256sum -c ../tilawa.sha256
+          stat -c '%s %n' *
+      - name: Download and check quran-asr-small (Abdou/quran-asr-small, MIT)
+        run: |
+          set -euo pipefail
+          api=https://huggingface.co/api/models/Abdou/quran-asr-small
+          curl -fsSL "$api" > hf_model.json
+          echo "licence: $(jq -r '.cardData.license // .license // "none"' hf_model.json)"
+          test "$(jq -r '.cardData.license // empty' hf_model.json | tr A-Z a-z)" = "mit"
+          curl -fsSL "$api/tree/main?recursive=true" > hf_tree.json
+          jq -r '.[] | select(.type=="file") | "\(.path)\t\(.size)\t\(.lfs.oid // "-")"' hf_tree.json
+          jq -r '.[] | select(.type=="file") | select(.path|test("\\.onnx$")) | .path' hf_tree.json > onnx.txt
+          jq -r '.[] | select(.type=="file") | select(.path|test("tokens")) | .path' hf_tree.json > tokens.txt
+          test "$(wc -l < onnx.txt)" = 1 || { echo "expected exactly one .onnx file"; exit 1; }
+          test "$(wc -l < tokens.txt)" = 1 || { echo "expected exactly one tokens file"; exit 1; }
+          : > asr.sha256
+          for p in $(cat onnx.txt tokens.txt); do
+            name="quran-asr-small-$(basename "$p")"
+            curl -fsSL --retry 3 -o "out/$name" "https://huggingface.co/Abdou/quran-asr-small/resolve/main/$p"
+            size=$(jq -r --arg p "$p" '.[]|select(.path==$p)|.size' hf_tree.json)
+            test "$(stat -c %s "out/$name")" = "$size"
+            oid=$(jq -r --arg p "$p" '.[]|select(.path==$p)|.lfs.oid // empty' hf_tree.json)
+            if [ -n "$oid" ]; then echo "$oid  $name" >> asr.sha256; fi
+          done
+          test "$(stat -c %s out/quran-asr-small-$(basename "$(cat onnx.txt)"))" = 36081762
+          test "$(stat -c %s out/quran-asr-small-$(basename "$(cat tokens.txt)"))" = 180
+          (cd out && sha256sum -c ../asr.sha256)
+          curl -fsSL -o out/QURAN_ASR_SMALL_README.md https://huggingface.co/Abdou/quran-asr-small/resolve/main/README.md
+          cp onnx.txt tokens.txt out/ 2>/dev/null || true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          rm -f onnx.txt tokens.txt
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            cat ../listening-lab/RELEASE_BODY.md
+            echo
+            echo "**Comparison model (lab switch only).** quran-asr-small by Abdou (Hugging Face \`Abdou/quran-asr-small\`), MIT licence; its model card is \`QURAN_ASR_SMALL_README.md\`. Files unchanged, renamed with the \`quran-asr-small-\` prefix; each checked against Hugging Face's own SHA-256."
+            echo
+            echo "All files and their SHA-256 are in \`SHA256SUMS.txt\`:"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } > ../notes.md
+          gh release create listening-lab-v1 --repo "$GITHUB_REPOSITORY" --target main \
+            --title "Listening lab v1 (test builds only)" --notes-file ../notes.md ./*
