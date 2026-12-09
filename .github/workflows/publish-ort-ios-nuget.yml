@@ -1,0 +1,84 @@
+# One-off: download.onnxruntime.ai serves a certificate that doesn't match its
+# name (curl 60, run 48344671768), so take ONNX Runtime 1.20.0's iPhone parts
+# from Microsoft's own sources instead, and add them to release
+# listening-lab-v1 for lab builds:
+#  - the iPhone xcframework zip exactly as it sits in Microsoft's signed NuGet
+#    package Microsoft.ML.OnnxRuntime 1.20.0 (signature verified);
+#  - the Objective-C wrapper sources and the C headers from Microsoft's GitHub
+#    tag v1.20.0 (commit recorded);
+#  - the official CocoaPods podspecs of onnxruntime-c and onnxruntime-objc
+#    1.20.0, as a reference for local podspecs;
+#  - Tilawa's phrases-v1.json from npm @tilawa/core 2.1.0 (SHA-256 fixed).
+# Any failed check stops it before anything is uploaded.
+name: Publish ONNX Runtime iPhone parts (from NuGet and GitHub)
+on:
+  push:
+    branches: [tools/ort-ios-1.20.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: The iPhone xcframework from Microsoft's signed NuGet package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          curl -fsSL -o ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.0/microsoft.ml.onnxruntime.1.20.0.nupkg
+          dotnet nuget verify --all ort.nupkg
+          unzip -l ort.nupkg | grep -i ios || true
+          mkdir nuget && unzip -q ort.nupkg -d nuget
+          xz=$(find nuget -path '*ios*' -name 'onnxruntime.xcframework.zip' | head -1)
+          test -n "$xz"
+          cp "$xz" out/onnxruntime-1.20.0-ios-xcframework-nuget.zip
+          unzip -l out/onnxruntime-1.20.0-ios-xcframework-nuget.zip | head -40
+      - name: The Objective-C sources and headers from Microsoft's GitHub tag v1.20.0
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --branch v1.20.0 --filter=blob:none --sparse https://github.com/microsoft/onnxruntime ortsrc
+          cd ortsrc
+          git sparse-checkout set objectivec include/onnxruntime
+          echo "tag v1.20.0 commit: $(git rev-parse HEAD)" | tee ../out/onnxruntime-1.20.0-github-commit.txt
+          zip -qr ../out/onnxruntime-objc-1.20.0-src.zip objectivec LICENSE
+          zip -qr ../out/onnxruntime-1.20.0-headers.zip include/onnxruntime LICENSE
+          cd ..
+          unzip -l out/onnxruntime-objc-1.20.0-src.zip | tail -3
+      - name: The official podspecs (reference)
+        run: |
+          set -euo pipefail
+          for n in onnxruntime-c onnxruntime-objc; do
+            h=$(printf %s "$n" | md5sum | cut -c1-3)
+            url="https://cdn.cocoapods.org/Specs/${h:0:1}/${h:1:1}/${h:2:1}/$n/1.20.0/$n.podspec.json"
+            curl -fsSL -o "out/$n-1.20.0.podspec.json" "$url"
+            jq . "out/$n-1.20.0.podspec.json"
+          done
+      - name: Tilawa's phrases file from npm
+        run: |
+          set -euo pipefail
+          npm pack @tilawa/core@2.1.0 --silent
+          mkdir tl && tar -xzf tilawa-core-2.1.0.tgz -C tl
+          p=$(find tl -name 'phrases-v1.json' | head -1); test -n "$p"
+          cp "$p" out/phrases-v1.json
+          echo "0277d8dd78d6042795c1332b5a322d08eb71e262a79ce8887b6d66b08c53f688  out/phrases-v1.json" | sha256sum -c
+          test "$(stat -c %s out/phrases-v1.json)" = 1452
+      - name: Add to release listening-lab-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum * > ../new.sums; cat ../new.sums
+          gh release download listening-lab-v1 --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir ../old
+          cat ../old/SHA256SUMS.txt ../new.sums | sort -k2 -u > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload listening-lab-v1 --repo "$GITHUB_REPOSITORY" $(ls | grep -v '^SHA256SUMS.txt$')
+          gh release upload listening-lab-v1 --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS.txt
+          gh release view listening-lab-v1 --repo "$GITHUB_REPOSITORY" --json body -q .body > ../body.md
+          {
+            cat ../body.md
+            echo
+            echo "**Added 9 Dec 2026 (lab builds only): ONNX Runtime 1.20.0 for iPhone (MIT, Microsoft).** \`download.onnxruntime.ai\`, CocoaPods' source for it, serves a certificate that doesn't match its name, so these come from Microsoft's own sources: the xcframework zip exactly as in Microsoft's signed NuGet package Microsoft.ML.OnnxRuntime 1.20.0 (signature verified); the Objective-C wrapper and the C headers from Microsoft's GitHub tag v1.20.0 (commit in \`onnxruntime-1.20.0-github-commit.txt\`); the official podspecs for reference. Also Tilawa's \`phrases-v1.json\` (MIT, @tilawa/core 2.1.0). Fingerprints in \`SHA256SUMS.txt\`."
+          } > ../body2.md
+          gh release edit listening-lab-v1 --repo "$GITHUB_REPOSITORY" --notes-file ../body2.md
