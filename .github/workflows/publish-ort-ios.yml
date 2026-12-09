@@ -1,0 +1,96 @@
+# One-off: add ONNX Runtime 1.20.0's two iPhone pod archives (onnxruntime-c,
+# onnxruntime-objc) and Tilawa's phrases file to release listening-lab-v1, so
+# lab builds stop depending on download.onnxruntime.ai. Nothing is uploaded
+# unless every check passes:
+#  - onnxruntime-c: every file of its xcframework is byte-identical to the one
+#    in Microsoft's signed NuGet package Microsoft.ML.OnnxRuntime 1.20.0
+#    (signature verified with `dotnet nuget verify`);
+#  - onnxruntime-objc: every source file is byte-identical to Microsoft's
+#    GitHub tag v1.20.0 (objectivec/);
+#  - phrases-v1.json: from npm @tilawa/core 2.1.0 (registry integrity checked
+#    by npm), SHA-256 fixed by PL3.
+name: Publish ONNX Runtime iPhone archives
+on:
+  push:
+    branches: [tools/ort-ios-1.20.0]
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the pod archives (retrying, the host is flaky)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in onnxruntime-c onnxruntime-objc; do
+            f="pod-archive-$p-1.20.0.zip"
+            for i in $(seq 1 20); do
+              if curl -fsSL --connect-timeout 20 -o "out/$f" "https://download.onnxruntime.ai/$f"; then echo "got $f"; break; fi
+              echo "try $i failed for $f"; rm -f "out/$f"; sleep 30
+            done
+            test -s "out/$f"
+          done
+          ls -l out
+      - name: Check onnxruntime-c against Microsoft's signed NuGet package
+        run: |
+          set -euo pipefail
+          curl -fsSL -o ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.0/microsoft.ml.onnxruntime.1.20.0.nupkg
+          dotnet nuget verify --all ort.nupkg
+          mkdir nuget podc && unzip -q ort.nupkg -d nuget && unzip -q out/pod-archive-onnxruntime-c-1.20.0.zip -d podc
+          find nuget -path '*ios*' | head -20
+          xz=$(find nuget -path '*ios*' -name 'onnxruntime.xcframework.zip' | head -1)
+          test -n "$xz"
+          mkdir nugetx && unzip -q "$xz" -d nugetx
+          a=$(find podc -type d -name onnxruntime.xcframework | head -1); b=$(find nugetx -type d -name onnxruntime.xcframework | head -1)
+          test -n "$a" && test -n "$b"
+          (cd "$a" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > a.sums
+          (cd "$b" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > b.sums
+          wc -l a.sums b.sums
+          diff a.sums b.sums && echo "onnxruntime-c xcframework: byte-identical to the signed NuGet package"
+      - name: Check onnxruntime-objc against Microsoft's GitHub tag v1.20.0
+        run: |
+          set -euo pipefail
+          mkdir podo && unzip -q out/pod-archive-onnxruntime-objc-1.20.0.zip -d podo
+          git clone -q --depth 1 --branch v1.20.0 --filter=blob:none --sparse https://github.com/microsoft/onnxruntime ortsrc
+          (cd ortsrc && git sparse-checkout set objectivec)
+          n=0; bad=0
+          while IFS= read -r -d '' f; do
+            base=$(basename "$f")
+            m=$(find ortsrc/objectivec -type f -name "$base" | head -1)
+            case "$base" in LICENSE*|*.md|*.txt) continue;; esac
+            if [ -z "$m" ]; then echo "not in tag: $f"; bad=$((bad+1)); continue; fi
+            if cmp -s "$f" "$m"; then n=$((n+1)); else echo "differs: $f"; bad=$((bad+1)); fi
+          done < <(find podo -type f \( -name '*.h' -o -name '*.m' -o -name '*.mm' \) -print0)
+          echo "objc source files identical: $n, problems: $bad"
+          test "$n" -gt 0 && test "$bad" = 0
+      - name: Tilawa's phrases file from npm
+        run: |
+          set -euo pipefail
+          npm pack @tilawa/core@2.1.0 --silent
+          mkdir tl && tar -xzf tilawa-core-2.1.0.tgz -C tl
+          p=$(find tl -name 'phrases-v1.json' | head -1); test -n "$p"
+          cp "$p" out/phrases-v1.json
+          echo "0277d8dd78d6042795c1332b5a322d08eb71e262a79ce8887b6d66b08c53f688  out/phrases-v1.json" | sha256sum -c
+          test "$(stat -c %s out/phrases-v1.json)" = 1452
+      - name: Add to release listening-lab-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum * | tee new.sums
+          gh release download listening-lab-v1 --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir old
+          cat old/SHA256SUMS.txt new.sums | grep -v ' new.sums$' | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload listening-lab-v1 --repo "$GITHUB_REPOSITORY" pod-archive-onnxruntime-c-1.20.0.zip pod-archive-onnxruntime-objc-1.20.0.zip phrases-v1.json
+          gh release upload listening-lab-v1 --repo "$GITHUB_REPOSITORY" --clobber SHA256SUMS.txt
+          gh release view listening-lab-v1 --repo "$GITHUB_REPOSITORY" --json body -q .body > body.md
+          {
+            cat body.md
+            echo
+            echo "**Added 9 Dec 2026 (lab builds only):** ONNX Runtime 1.20.0's iPhone pod archives (\`onnxruntime-c\`, \`onnxruntime-objc\`; MIT, Microsoft), unchanged, so lab builds don't depend on download.onnxruntime.ai. Before upload, the onnxruntime-c xcframework was checked byte for byte against Microsoft's signed NuGet package Microsoft.ML.OnnxRuntime 1.20.0, and the onnxruntime-objc sources against Microsoft's GitHub tag v1.20.0. Also Tilawa's \`phrases-v1.json\` (MIT, from @tilawa/core 2.1.0). Fingerprints in \`SHA256SUMS.txt\`."
+          } > body2.md
+          gh release edit listening-lab-v1 --repo "$GITHUB_REPOSITORY" --notes-file body2.md
